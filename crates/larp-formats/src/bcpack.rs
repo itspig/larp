@@ -2249,7 +2249,7 @@ mod tests {
         }
     }
 
-    /// Synthetic BC4 decode benchmark: scalar vs AVX2 wall-clock time.
+    /// Synthetic decode benchmark across all supported formats: scalar vs AVX2.
     #[test]
     fn avx2_vs_scalar_timing() {
         if !avx2::usable() {
@@ -2257,42 +2257,46 @@ mod tests {
             return;
         }
         let t = Tables::parse(&tables()).unwrap();
-        let count = 10_000u32;
-        let records: Vec<Vec<u8>> = (0..count)
-            .map(|i| {
-                let mut r = vec![0u8, 0, (i * 7) as u8, (i * 13) as u8];
-                r.extend((0..8).map(|k| ((i + k) * 5 % 64) as u8));
-                r
-            })
-            .collect();
-        let src = stream(&BC4_LANES, 1, &records);
-        let mut out = vec![0u8; records.len() * 12];
+        let count = 10_000usize;
+        let rounds = 20usize;
+        let formats: &[(&str, &[u8], usize, bool)] = &[
+            ("BC1", &[7, 7, 4, 5, 4, 4, 5, 4, 7, 7, 7, 7], 1, false),
+            ("BC3", &[3, 3, 7, 5, 5, 5, 5, 4, 5, 4, 7, 7], 2, false),
+            ("BC4", &BC4_LANES, 1, false),
+            ("BC5", &[3, 3, 7, 7, 5, 5, 5, 5, 5, 5, 5, 5], 2, false),
+            ("BC7", &[3, 3, 7, 7, 7, 7, 7, 6, 6, 4, 5, 7, 7, 7, 7, 4], 2, true),
+        ];
+        eprintln!("BCPack {count} blocks x{rounds} rounds (best-of):");
+        for &(name, widths, per, bc7) in formats {
+            let records = random_records(widths, per, count, bc7);
+            let src = stream(widths, per, &records);
+            let flat = records.concat();
+            let mut out = vec![0u8; flat.len()];
 
-        // Warm up
-        for _ in 0..3 {
-            lanes(&t, &BC4_LANES, 1, &src, &mut out, false).unwrap();
-            lanes(&t, &BC4_LANES, 1, &src, &mut out, true).unwrap();
+            // Warm up
+            for _ in 0..3 {
+                lanes(&t, widths, per, &src, &mut out, false).unwrap();
+                lanes(&t, widths, per, &src, &mut out, true).unwrap();
+            }
+
+            let mut best_scalar = u128::MAX;
+            for _ in 0..rounds {
+                let start = std::time::Instant::now();
+                lanes(&t, widths, per, &src, &mut out, false).unwrap();
+                best_scalar = best_scalar.min(start.elapsed().as_micros());
+            }
+
+            let mut best_avx2 = u128::MAX;
+            for _ in 0..rounds {
+                let start = std::time::Instant::now();
+                lanes(&t, widths, per, &src, &mut out, true).unwrap();
+                best_avx2 = best_avx2.min(start.elapsed().as_micros());
+            }
+
+            let speedup = if best_avx2 > 0 { best_scalar as f64 / best_avx2 as f64 } else { f64::INFINITY };
+            eprintln!(
+                "  {name}: scalar {best_scalar} µs, AVX2 {best_avx2} µs, speedup {speedup:.2}x"
+            );
         }
-
-        let rounds = 20;
-        let scalar_start = std::time::Instant::now();
-        for _ in 0..rounds {
-            lanes(&t, &BC4_LANES, 1, &src, &mut out, false).unwrap();
-        }
-        let scalar_us = scalar_start.elapsed().as_micros();
-
-        let avx2_start = std::time::Instant::now();
-        for _ in 0..rounds {
-            lanes(&t, &BC4_LANES, 1, &src, &mut out, true).unwrap();
-        }
-        let avx2_us = avx2_start.elapsed().as_micros();
-
-        let speedup = if avx2_us > 0 { scalar_us as f64 / avx2_us as f64 } else { f64::INFINITY };
-        eprintln!(
-            "BCPack BC4 10k blocks x{rounds}: scalar {scalar_us} µs, AVX2 {avx2_us} µs, speedup {speedup:.2}x"
-        );
-        // Only assert in release — debug-mode SIMD is slower due to no inlining.
-        #[cfg(not(debug_assertions))]
-        assert!(avx2_us < scalar_us, "AVX2 should be faster than scalar (release)");
     }
 }

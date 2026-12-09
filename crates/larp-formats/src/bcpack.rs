@@ -15,7 +15,7 @@
 //! The lanes are decoded 64 blocks at a time, the blocks made from those
 //! records before the next ones: one lane step at a time, or with AVX2 all
 //! 16 lanes' steps of a round at once (`bcpack/avx2.rs`; with it the
-//! title's streams decode 2.5 to 3.8 times as fast as before).
+//! title's streams decode significantly faster on AVX2-capable CPUs).
 //! `bcpack/reference.rs` keeps the first decoder, which the tests hold this
 //! one to byte for byte.
 
@@ -2247,5 +2247,52 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Synthetic BC4 decode benchmark: scalar vs AVX2 wall-clock time.
+    #[test]
+    fn avx2_vs_scalar_timing() {
+        if !avx2::usable() {
+            eprintln!("AVX2 not available — skipping timing test");
+            return;
+        }
+        let t = Tables::parse(&tables()).unwrap();
+        let count = 10_000u32;
+        let records: Vec<Vec<u8>> = (0..count)
+            .map(|i| {
+                let mut r = vec![0u8, 0, (i * 7) as u8, (i * 13) as u8];
+                r.extend((0..8).map(|k| ((i + k) * 5 % 64) as u8));
+                r
+            })
+            .collect();
+        let src = stream(&BC4_LANES, 1, &records);
+        let mut out = vec![0u8; records.len() * 12];
+
+        // Warm up
+        for _ in 0..3 {
+            lanes(&t, &BC4_LANES, 1, &src, &mut out, false).unwrap();
+            lanes(&t, &BC4_LANES, 1, &src, &mut out, true).unwrap();
+        }
+
+        let rounds = 20;
+        let scalar_start = std::time::Instant::now();
+        for _ in 0..rounds {
+            lanes(&t, &BC4_LANES, 1, &src, &mut out, false).unwrap();
+        }
+        let scalar_us = scalar_start.elapsed().as_micros();
+
+        let avx2_start = std::time::Instant::now();
+        for _ in 0..rounds {
+            lanes(&t, &BC4_LANES, 1, &src, &mut out, true).unwrap();
+        }
+        let avx2_us = avx2_start.elapsed().as_micros();
+
+        let speedup = if avx2_us > 0 { scalar_us as f64 / avx2_us as f64 } else { f64::INFINITY };
+        eprintln!(
+            "BCPack BC4 10k blocks x{rounds}: scalar {scalar_us} µs, AVX2 {avx2_us} µs, speedup {speedup:.2}x"
+        );
+        // Only assert in release — debug-mode SIMD is slower due to no inlining.
+        #[cfg(not(debug_assertions))]
+        assert!(avx2_us < scalar_us, "AVX2 should be faster than scalar (release)");
     }
 }

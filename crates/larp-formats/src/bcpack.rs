@@ -2250,7 +2250,9 @@ mod tests {
     }
 
     /// Synthetic decode benchmark across all supported formats: scalar vs AVX2.
+    /// Run with: `cargo test --release -p larp-formats avx2_vs_scalar_timing -- --ignored --nocapture`
     #[test]
+    #[ignore]
     fn avx2_vs_scalar_timing() {
         if !avx2::usable() {
             eprintln!("AVX2 not available — skipping timing test");
@@ -2259,37 +2261,36 @@ mod tests {
         let t = Tables::parse(&tables()).unwrap();
         let count = 10_000usize;
         let rounds = 20usize;
-        let formats: &[(&str, &[u8], usize, bool)] = &[
-            ("BC1", &[7, 7, 4, 5, 4, 4, 5, 4, 7, 7, 7, 7], 1, false),
-            ("BC3", &[3, 3, 7, 5, 5, 5, 5, 4, 5, 4, 7, 7], 2, false),
-            ("BC4", &BC4_LANES, 1, false),
-            ("BC5", &[3, 3, 7, 7, 5, 5, 5, 5, 5, 5, 5, 5], 2, false),
-            ("BC7", &[3, 3, 7, 7, 7, 7, 7, 6, 6, 4, 5, 7, 7, 7, 7, 4], 2, true),
+        let formats: &[(&str, u8, usize, &[u8], usize, bool)] = &[
+            ("BC1", 1, 8, &[7, 7, 4, 5, 4, 4, 5, 4, 7, 7, 7, 7], 1, false),
+            ("BC3", 3, 16, &[3, 3, 7, 5, 5, 5, 5, 4, 5, 4, 7, 7], 2, false),
+            ("BC4", 4, 8, &BC4_LANES, 1, false),
+            ("BC5", 5, 16, &[3, 3, 7, 7, 5, 5, 5, 5, 5, 5, 5, 5], 2, false),
+            ("BC7", 7, 16, &[3, 3, 7, 7, 7, 7, 7, 6, 6, 4, 5, 7, 7, 7, 7, 4], 2, true),
         ];
-        eprintln!("BCPack {count} blocks x{rounds} rounds (best-of):");
-        for &(name, widths, per, bc7) in formats {
+        eprintln!("BCPack end-to-end decode: {count} blocks x{rounds} rounds (best-of):");
+        for &(name, bc, block, widths, per, bc7) in formats {
             let records = random_records(widths, per, count, bc7);
             let src = stream(widths, per, &records);
-            let flat = records.concat();
-            let mut out = vec![0u8; flat.len()];
+            let mut dst = vec![0u8; count * block];
 
             // Warm up
             for _ in 0..3 {
-                lanes(&t, widths, per, &src, &mut out, false).unwrap();
-                lanes(&t, widths, per, &src, &mut out, true).unwrap();
+                decode_with(bc, &src, &mut dst, &t, false).unwrap();
+                decode_with(bc, &src, &mut dst, &t, true).unwrap();
             }
 
             let mut best_scalar = u128::MAX;
             for _ in 0..rounds {
                 let start = std::time::Instant::now();
-                lanes(&t, widths, per, &src, &mut out, false).unwrap();
+                decode_with(bc, &src, &mut dst, &t, false).unwrap();
                 best_scalar = best_scalar.min(start.elapsed().as_micros());
             }
 
             let mut best_avx2 = u128::MAX;
             for _ in 0..rounds {
                 let start = std::time::Instant::now();
-                lanes(&t, widths, per, &src, &mut out, true).unwrap();
+                decode_with(bc, &src, &mut dst, &t, true).unwrap();
                 best_avx2 = best_avx2.min(start.elapsed().as_micros());
             }
 

@@ -1,0 +1,79 @@
+name: exp-build
+
+# Build larp.exe from the experimental branch (main + cherry-picked perf PRs).
+# Manual only: Actions -> exp-build -> Run workflow.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust toolchain
+        shell: pwsh
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustc -V
+          cargo -V
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: larp-exp
+
+      # larp's build.rs compiles shaders/replace/*.hlsl with dxc (-HV 2021, SM 6.6).
+      - name: Locate a working DXC
+        shell: pwsh
+        run: |
+          $kits  = "C:\Program Files (x86)\Windows Kits\10\bin"
+          $probe = Join-Path $env:RUNNER_TEMP "p.hlsl"
+          "[numthreads(1,1,1)] void main() {}" | Set-Content -Path $probe -Encoding ASCII
+          $out   = Join-Path $env:RUNNER_TEMP "p.dxil"
+          $found = Get-ChildItem -Path $kits -Filter dxc.exe -Recurse -ErrorAction SilentlyContinue |
+                   Where-Object { $_.FullName -match '\\x64\\dxc\.exe$' } |
+                   Sort-Object FullName -Descending | Select-Object -First 1
+          $working = $null
+          if ($found) {
+            & $found.FullName -nologo -T cs_6_6 -E main -HV 2021 -O3 $probe -Fo $out *> $null
+            if ($LASTEXITCODE -eq 0 -and (Test-Path $out)) { $working = $found.FullName }
+          }
+          if (-not $working) {
+            Write-Host "Windows SDK dxc missing or too old; fetching Microsoft DXC v1.10.2611."
+            $zip = Join-Path $env:RUNNER_TEMP "dxc.zip"
+            $dir = Join-Path $env:RUNNER_TEMP "dxc"
+            Invoke-WebRequest -Uri "https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.10.2611/dxc_2026_11_26.zip" -OutFile $zip
+            Expand-Archive -Path $zip -DestinationPath $dir -Force
+            $working = (Get-ChildItem -Path $dir -Filter dxc.exe -Recurse |
+                        Where-Object { $_.FullName -match '\\x64\\dxc\.exe$' } | Select-Object -First 1).FullName
+          }
+          if (-not $working) { throw "no working x64 dxc.exe with -HV 2021" }
+          Write-Host "DXC: $working"
+          "DXC=$working" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Build larp.exe
+        shell: pwsh
+        run: |
+          cargo build --release --locked -p larp --bin larp
+          if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
+
+      - name: Stage and hash
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path stage | Out-Null
+          Copy-Item target/release/larp.exe stage/
+          if (Test-Path target/shader-replace) { Copy-Item target/shader-replace stage/shader-replace -Recurse }
+          Get-FileHash stage/larp.exe -Algorithm SHA256 | Format-List
+          Get-Item stage/larp.exe | Select-Object Length,LastWriteTime | Format-List
+          Get-ChildItem stage -Recurse -File | Measure-Object -Property Length -Sum | Select-Object Count,Sum | Format-List
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: larp-exp-windows
+          path: stage
+          if-no-files-found: error
